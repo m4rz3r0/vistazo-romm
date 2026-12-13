@@ -83,6 +83,21 @@ def save_in_step(here, rom_id):
         pass
 
 
+def save_after(here, rom_id):
+    """Tells Vistazo RomM the game has closed, so it sends the save to RomM itself: Steam may be
+    closing as well. Only the telling is waited for, briefly."""
+    import socket
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(os.path.join(here, "launch.sock"))
+            s.sendall(rom_id.encode("ascii") + b" ended\n")
+            while s.recv(64):
+                pass
+    except (OSError, ValueError):
+        pass
+
+
 def leaves(root):
     """The processes under root (root itself if it has none yet) that have no children of their
     own, as (pid, its start time) so that a number reused later is never taken for them."""
@@ -191,6 +206,7 @@ def main(argv):
             handled = len(stopping)
             forward(child.pid, sent)
         insist(sent, insisted)
+    save_after(here, argv[1])
     return code if code >= 0 else 128 - code
 
 

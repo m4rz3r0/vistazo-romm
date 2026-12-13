@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import ssl
 import stat
+import subprocess
 import threading
 import time
 import urllib.error
@@ -171,6 +172,16 @@ def _key_scopes(key):
     return {str(x) for x in scopes} if isinstance(scopes, list) else set(SCOPES)
 
 
+def _launch_appid(rom_id):
+    """The Steam entry made for RomM's game `rom_id`, or 0."""
+    rom_id = _number(rom_id)
+    if rom_id <= 0:
+        return 0
+    with _lock:
+        games = _read_games()["games"]
+    return next((_number(a) for a, g in games.items() if isinstance(g, dict) and _number(g.get("rom_id")) == rom_id), 0)
+
+
 def _games_key():
     """(server, key) when the stored key is for this server and may look after games, else
     (None, why): "unlinked", "moved" or "limited" (a key for achievements only)."""
@@ -282,6 +293,10 @@ LAUNCH_SOCKET = os.path.join(RUNTIME, "launch.sock")
 LAUNCH_WAIT = 20
 _launch_server = [None]
 _released = {}  # appid -> when (time.monotonic()) its launcher was last told to go on and start it
+# After a game ends its save is sent to RomM from here, tried again while RomM cannot be
+# reached (it may be starting up) or the save is busy: these waits, in seconds, one per try.
+SAVE_AFTER_WAITS = (2, 15, 45, 120, 300, 900)
+_after = set()  # the uploads after a game ended still under way (kept so none is collected)
 # RomM's platform -> RetroDECK's folder for it. Only the systems in use; more as they are needed.
 SYSTEMS = {
     "nds": "nds", "nintendo-ds": "nds",
@@ -2892,6 +2907,14 @@ PF_LOOK_EVERY = 3  # seconds between two looks at whether the catalog changed
 PF_ADD_WAIT = 60  # seconds Steam has to make the entry of a game asked for from the TV
 PF_COVERS_AT_ONCE = 8  # covers of games without an entry fetched in one round
 _pf = {"groups": None, "read": 0.0, "adding": {}, "written": None, "server": None, "task": None}
+# A game asked for from the TV with no Steam entry yet needs Steam, where the frontend lives that
+# makes the entry. Where Steam is not kept open (a PC that shows its games through Punktfunk), the
+# add-on opens it itself, out of sight, has the entry made and closes it again.
+PF_STEAM_UNIT = "vistazo-romm-steam"  # the unit of the player's own systemd Steam runs in then
+PF_STEAM_WAIT = 90  # seconds Steam has to come up with the frontend in it
+PF_STEAM_LINGER = 30  # seconds it stays open after the last entry: its pictures and its place in the library
+# "opened" and "front": when the add-on last opened Steam, and when the frontend last called.
+_steam = {"opened": 0.0, "front": 0.0, "task": None}
 # How a download of the add-on's reads on Punktfunk's screens: its words for what went wrong.
 PF_WHY = {
     "unlinked": "Vistazo RomM no está conectado con RomM.",
@@ -3023,12 +3046,12 @@ def _pf_refresh():
         _pf["groups"] = _pf_groups_kept()
     server, key = _games_key()
     now = time.monotonic()
-    # RomM is read once with nothing kept yet, and then only while someone is using it (a call
-    # in the last PF_LIBRARY_EVERY), at most every PF_LIBRARY_EVERY: never to keep it awake.
+    # RomM is read once each time the add-on starts and once when Punktfunk's side asks for it
+    # ("refresh": games were added to RomM), and otherwise only while someone is using it (a
+    # call in the last PF_LIBRARY_EVERY), at most every PF_LIBRARY_EVERY: never to keep it awake.
     asked = _romm_asked["at"]
     awake = asked is not None and now - asked < PF_LIBRARY_EVERY
-    due = _pf["groups"] is None and not _pf["read"] or awake and (
-        not _pf["read"] or now - _pf["read"] > PF_LIBRARY_EVERY)
+    due = not _pf["read"] or awake and now - _pf["read"] > PF_LIBRARY_EVERY
     _quiet.on = True
     try:
         if server and due:
@@ -3068,32 +3091,124 @@ def _pf_row(key, job):
     return row
 
 
+def _steam_running():
+    """Whether the player's Steam is running."""
+    me = os.getuid()
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            if os.stat("/proc/" + pid).st_uid != me:
+                continue
+            with open("/proc/%s/comm" % pid) as f:
+                if f.read().strip() == "steam":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _steam_tool(*words, timeout=20):
+    """Runs a program of the player's systemd (systemd-run, systemctl) and gives its exit code,
+    or None when it could not be run. What they start has the player's session for its
+    surroundings, not the add-on's."""
+    program = shutil.which(words[0])
+    if not program:
+        return None
+    env = dict(os.environ)
+    env.pop("LD_LIBRARY_PATH", None)  # Decky's own libraries are not for other programs
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", "unix:path=%s/bus" % env["XDG_RUNTIME_DIR"])
+    try:
+        return subprocess.run((program,) + words[1:], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=timeout).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _steam_program():
+    """Steam's own program: the system's, rather than whatever comes before it in PATH."""
+    return "/usr/bin/steam" if os.access("/usr/bin/steam", os.X_OK) else shutil.which("steam")
+
+
+def _steam_open():
+    """Opens Steam out of sight: on a screen of its own nobody sees (a headless gamescope) and
+    without its window. True when it was started."""
+    steam, gamescope = _steam_program(), shutil.which("gamescope")
+    if not steam or not gamescope:
+        return False
+    return _steam_tool("systemd-run", "--user", "--quiet", "--collect", "--unit=" + PF_STEAM_UNIT, gamescope,
+                       "--backend", "headless", "-W", "1280", "-H", "720", "--", steam, "-silent") == 0
+
+
+def _steam_ours():
+    """Whether the Steam the add-on opened is still there."""
+    return _steam_tool("systemctl", "--user", "--quiet", "is-active", PF_STEAM_UNIT) == 0
+
+
+def _steam_close(wait=True):
+    """Closes the Steam the add-on opened, and no other, the way its own menu does, so that it
+    keeps the entries made. Only when it will not go is it stopped."""
+    if not _steam_ours():
+        return
+    steam = _steam_program()
+    if steam:
+        _steam_tool("systemd-run", "--user", "--quiet", "--collect", *(("--wait",) if wait else ()), steam,
+                    "-shutdown", timeout=40)
+    if not wait:
+        return
+    end = time.monotonic() + 30
+    while time.monotonic() < end:
+        if not _steam_ours():
+            return
+        time.sleep(1)
+    _steam_tool("systemctl", "--user", "stop", PF_STEAM_UNIT, timeout=30)
+
+
 def _pf_downloads(catalog):
     """Every download of the add-on's Punktfunk may show, by the game's number on Punktfunk."""
     rows = []
+    now = time.monotonic()
+    told = set()
     with _lock:
         games = _read_games()["games"]
         for game in catalog:
             appid = game["appid"]
             if appid:
-                _pf["adding"].pop(game["key"], None)
+                key = game["key"]
+                asked = _pf["adding"].get(key)
                 job = _jobs.get(appid)
                 part = None if job else _kept_part(games.get(str(appid)))
                 if job and not job.get("to"):  # a version being brought is not a download of the game
-                    rows.append(_pf_row(game["key"], job))
+                    rows.append(_pf_row(key, job))
                 elif part:  # paused before a restart
-                    rows.append({"key": game["key"], "state": "paused", "done": os.path.getsize(part),
+                    rows.append({"key": key, "state": "paused", "done": os.path.getsize(part),
                                  "total": game["size"]})
-    now = time.monotonic()
+                elif asked and not asked.get("why") and not game["installed"] and \
+                        now - asked.setdefault("made", now) <= PF_ADD_WAIT:
+                    # Its entry is made but the frontend has not started its download yet (it files
+                    # the entry first): a game missing from this list is one Punktfunk calls
+                    # cancelled, and the TV would stop waiting for it.
+                    rows.append({"key": key, "state": "queued", "done": 0, "total": asked["size"],
+                                 "phase": "Preparando la descarga"})
+                    told.add(key)
+                    continue
+                _pf["adding"].pop(key, None)
     for key, asked in list(_pf["adding"].items()):
-        why = asked.get("why") or ("late" if now - asked["since"] > PF_ADD_WAIT else "")
+        if key in told:
+            continue
+        # While Steam is being opened for it the wait is not Steam's: see Plugin._pf_steam.
+        late = not asked.get("opening") and now - asked["since"] > PF_ADD_WAIT
+        why = asked.get("why") or ("late" if late else "")
         if why:
             rows.append({"key": key, "state": "failed", "done": 0, "total": asked["size"], "error": _pf_say(why)})
             if now - asked["since"] > PF_ADD_WAIT * 2:
                 _pf["adding"].pop(key, None)
         else:
             rows.append({"key": key, "state": "queued", "done": 0, "total": asked["size"],
-                         "phase": "Creando la entrada en Steam"})
+                         "phase": "Abriendo Steam" if asked.get("opening") else "Creando la entrada en Steam"})
     return rows
 
 
@@ -3102,6 +3217,9 @@ class Plugin:
         """"linked" (a key for RomM's address that may look after games), "limited" (the same,
         for achievements only), "unlinked", "moved" (the address changed: pair again) or
         "no-server" (no address yet)."""
+        # The frontend asks this as it loads, right before it starts listening: from here on a
+        # Steam the add-on opened can be asked for entries (see _pf_steam).
+        _steam["front"] = time.monotonic()
         server = _server()
         key = _read_key()
         if not server:
@@ -4322,11 +4440,8 @@ class Plugin:
         brought in step with RomM while the emulator is not yet running. Answers the state, and
         tells the frontend, which says on screen what the player should know (a newer save was
         brought; RomM could not be asked; both changed)."""
-        rom_id = _number(rom_id)
-        with _lock:
-            games = _read_games()["games"]
-        appid = next((_number(a) for a, g in games.items() if isinstance(g, dict) and _number(g.get("rom_id")) == rom_id), 0)
-        if rom_id <= 0 or not appid:
+        appid = _launch_appid(rom_id)
+        if not appid:
             return {"state": "game"}
         deadline = time.monotonic() + LAUNCH_WAIT
         try:
@@ -4344,12 +4459,42 @@ class Plugin:
             decky.logger.warning("Start notice not sent: %s", e)
         return out
 
+    async def save_after_end(self, rom_id):
+        """The launcher says this once the emulator has closed: the save it left goes to RomM from
+        here, without Steam, which may be closing too (a stream stopped from the TV ends its
+        session). RomM may be waking up meanwhile, so it is tried again for a while. Answers at
+        once ("asked"); the upload goes on alone."""
+        appid = _launch_appid(rom_id)
+        if not appid:
+            return {"state": "game"}
+        task = asyncio.get_running_loop().create_task(self._save_after(appid, time.monotonic()))
+        _after.add(task)
+        task.add_done_callback(_after.discard)
+        return {"state": "asked"}
+
+    async def _save_after(self, appid, ended):
+        out = {"state": "game"}
+        for wait in SAVE_AFTER_WAITS:
+            await asyncio.sleep(wait)
+            if _released.get(appid, 0.0) > ended:
+                return {"state": "again"}  # started again: its own end sends the save then
+            out = await self._save_sync(appid)
+            if out["state"] not in ("unreachable", "busy"):
+                break
+        decky.logger.info("Save after the game %s ended: %s", appid, out["state"])
+        return out
+
     async def _launch_asked(self, reader, writer):
-        """One question from the launcher over its socket: a game's number in RomM, answered with
-        the state of its save once it is in step (or could not be)."""
+        """One line from the launcher over its socket: a game's number in RomM before it starts,
+        answered with the state of its save once it is in step (or could not be); or the number
+        and "ended" once it has closed, answered at once while its save goes to RomM."""
         try:
             line = await asyncio.wait_for(reader.readline(), 2)
-            out = await self.save_before_start(line.decode("ascii", "ignore").strip())
+            asked = line.decode("ascii", "ignore").split()
+            if len(asked) == 2 and asked[1] == "ended":
+                out = await self.save_after_end(asked[0])
+            else:
+                out = await self.save_before_start(asked[0] if len(asked) == 1 else "")
             writer.write((_text(out.get("state")) + "\n").encode("ascii", "ignore"))
             await writer.drain()
         except Exception as e:
@@ -4390,16 +4535,78 @@ class Plugin:
         if not game["system"]:
             return {"ok": False, "say": _pf_say("system")}
         asked = _pf["adding"].get(key)
-        if asked and not asked.get("why") and time.monotonic() - asked["since"] <= PF_ADD_WAIT:
+        if asked and not asked.get("why") and (
+                asked.get("opening") or time.monotonic() - asked["since"] <= PF_ADD_WAIT):
             return {"ok": True}
-        _pf["adding"][key] = {"since": time.monotonic(), "why": "", "size": game["size"]}
+        asked = _pf["adding"][key] = {"since": time.monotonic(), "why": "", "size": game["size"], "opening": False,
+                                      "versions": game["versions"], "name": game["name"]}
+        # With Steam closed nobody would hear: the add-on opens it out of sight, and the entry is
+        # asked for once the frontend is in it (_pf_steam). A Steam that cannot be opened is
+        # asked as before, and the TV told it was too late.
+        loop = asyncio.get_running_loop()
+        coming = _steam["task"] is not None and _steam["front"] < _steam["opened"]
+        if not coming and not await loop.run_in_executor(None, _steam_running):
+            if await loop.run_in_executor(None, _steam_open):
+                decky.logger.info("Steam opened out of sight for an entry asked from Punktfunk")
+                _steam["opened"] = time.monotonic()
+                _steam["task"] = loop.create_task(self._pf_steam())
+                coming = True
+        if coming:
+            asked["opening"] = True
+            return {"ok": True}
+        if not await self._pf_entry(key, asked):
+            return {"ok": False, "say": _pf_say("late")}
+        return {"ok": True}
+
+    async def _pf_entry(self, key, asked):
+        """Asks the frontend for the Steam entry of a game asked for from the TV."""
         try:
-            await decky.emit("vistazo_romm_add", key, game["versions"], game["name"])
+            await decky.emit("vistazo_romm_add", key, asked["versions"], asked["name"])
         except Exception as e:
             decky.logger.warning("Entry for Punktfunk not asked for: %s", e)
             _pf["adding"].pop(key, None)
-            return {"ok": False, "say": _pf_say("late")}
-        return {"ok": True}
+            return False
+        return True
+
+    async def _pf_steam(self):
+        """Sees through a Steam the add-on opened: the entries waiting for it are asked for once
+        the frontend is there, and Steam is closed a while after the last one is made or given
+        up. A game asked for meanwhile is heard by the same Steam."""
+        loop = asyncio.get_running_loop()
+        opened = _steam["opened"]
+        try:
+            while _steam["front"] < opened and time.monotonic() - opened < PF_STEAM_WAIT:
+                await asyncio.sleep(0.5)
+            there = _steam["front"] >= opened
+            if not there:
+                decky.logger.warning("Steam opened out of sight never had the frontend in it")
+                _steam["opened"] = 0.0  # nothing is coming any more
+            for key, asked in list(_pf["adding"].items()):
+                if asked.get("opening"):
+                    asked["opening"] = False
+                    asked["since"] = time.monotonic()
+                    if there:
+                        await self._pf_entry(key, asked)
+                    else:
+                        asked["why"] = "late"
+            quiet = None
+            while True:
+                await asyncio.sleep(1)
+                # What Steam has made by now leaves the list of those waiting.
+                await loop.run_in_executor(None, lambda: _pf_downloads(_pf_catalog(_pf["groups"])))
+                now = time.monotonic()
+                waiting = [a for a in _pf["adding"].values() if not a.get("why") and now - a["since"] <= PF_ADD_WAIT]
+                if waiting:
+                    quiet = None
+                elif quiet is None:
+                    quiet = now
+                elif now - quiet >= PF_STEAM_LINGER:
+                    break
+        finally:
+            _steam["task"] = None
+            _steam["opened"] = 0.0
+        await loop.run_in_executor(None, _steam_close)
+        decky.logger.info("Steam opened out of sight closed again")
 
     async def _pf_act(self, verb, key):
         """Pause, cancel or remove, asked from Punktfunk."""
@@ -4423,7 +4630,8 @@ class Plugin:
 
     async def _pf_asked(self, reader, writer):
         """One question from Punktfunk's plugin over its socket, as a line of JSON: {"ask": "install",
-        "pause", "cancel", "uninstall", "downloads" or "appid", "key": the game's number}."""
+        "pause", "cancel", "uninstall", "downloads", "rom", "appid" or "refresh", "key": the game's
+        number}."""
         try:
             line = await asyncio.wait_for(reader.readline(), 5)
             ask = json.loads(line.decode("utf-8", "ignore") or "{}")
@@ -4437,9 +4645,22 @@ class Plugin:
                 out = await self._pf_install(key)
             elif verb in ("pause", "cancel", "uninstall"):
                 out = await self._pf_act(verb, key)
+            elif verb == "rom":
+                # The version of this game that is here, for vistazo-play to start: none while
+                # it is still coming.
+                game = await self._pf_game(key)
+                ready = bool(game and game["installed"] and game["rom_id"])
+                if ready and game["appid"]:
+                    ready = not _active(_jobs.get(game["appid"]))
+                out = {"ok": ready, "rom_id": game["rom_id"] if ready else 0}
             elif verb == "appid":
                 game = await self._pf_game(key)
                 out = {"ok": bool(game and game["appid"]), "appid": game["appid"] if game else 0}
+            elif verb == "refresh":
+                # Games were added to RomM: its library is read again at the next look, whoever
+                # is or is not using it.
+                _pf["read"] = 0.0
+                out = {"ok": True}
             else:
                 out = {"ok": False, "say": "?"}
             writer.write((json.dumps(out) + "\n").encode("utf-8"))
@@ -4484,6 +4705,8 @@ class Plugin:
                 os.chmod(PF_SOCKET, 0o600)
                 _install_program(PLAYER_SOURCE, PLAYER)
                 _pf["task"] = asyncio.get_running_loop().create_task(self._pf_loop())
+                # A Steam left open out of sight by the add-on's last run: nobody is using it.
+                asyncio.get_running_loop().run_in_executor(None, _steam_close)
             except Exception as e:  # Punktfunk then lists only what Steam has, as before
                 decky.logger.warning("Punktfunk socket not opened: %s", e)
         _move_in()
@@ -4508,6 +4731,11 @@ class Plugin:
         if _pf["task"] is not None:
             _pf["task"].cancel()
             _pf["task"] = None
+        if _steam["task"] is not None:
+            _steam["task"].cancel()
+            _steam["task"] = None
+            # Told to close, without waiting for it: the add-on is going.
+            await asyncio.get_running_loop().run_in_executor(None, _steam_close, False)
         if _pf["server"] is not None:
             _pf["server"].close()
             _pf["server"] = None

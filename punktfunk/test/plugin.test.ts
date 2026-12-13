@@ -48,33 +48,37 @@ test("one entry per game, installed or not, and the other shortcuts as before", 
 		[2600000000, shortcut(2600000000, "Hidden", "/x", true)],
 	]);
 	const entries = entriesFrom(catalog, shortcuts, []);
-	expect(entries.map((e) => e.external_id)).toEqual(["17", "26", "40", "steam-2501829966"]);
-	const [installed, missing, fresh, other] = entries;
+	expect(entries.map((e) => e.external_id)).toEqual(["17", "26", "40", "41", "steam-2501829966"]);
+	const [installed, missing, fresh, unlisted, other] = entries;
+	const play = (key: string) => ({
+		kind: "exec",
+		value: "play",
+		args: [
+			{ name: "player", value: PLAYER },
+			{ name: "game", value: key },
+		],
+	});
+	// Every RomM game starts through the add-on's launcher, never through Steam.
 	expect(installed).toMatchObject({
 		title: "PokéPark Wii: Pikachu's Adventure",
-		launch: { kind: "steam_appid", value: "9702949717247262720" },
+		launch: play("17"),
 		detect: { exe: LAUNCHER },
 		platform: "Nintendo Wii",
+		install: { state: "installed", size_bytes: 2286070096 },
 	});
-	expect(installed?.install).toBeUndefined();
 	expect(missing).toMatchObject({
 		title: "Wii Sports",
-		launch: { kind: "steam_appid" },
+		launch: play("26"),
 		install: { state: "missing", size_bytes: 724932424 },
 	});
 	expect(fresh).toMatchObject({
 		title: "Game 40",
-		launch: {
-			kind: "exec",
-			value: "play",
-			args: [
-				{ name: "player", value: PLAYER },
-				{ name: "game", value: "40" },
-			],
-		},
+		launch: play("40"),
 		detect: { exe: LAUNCHER },
 		install: { state: "missing" },
 	});
+	// Its Steam entry removed by hand: it still starts, Steam is not needed for that.
+	expect(unlisted).toMatchObject({ title: "Game 41", launch: play("41") });
 	expect(other).toMatchObject({
 		title: "RetroDECK",
 		detect: { exe: "/usr/bin/flatpak" },

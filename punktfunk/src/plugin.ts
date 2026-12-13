@@ -1,8 +1,8 @@
 // Vistazo RomM for Punktfunk: RomM's games in Punktfunk's library, downloaded from the TV.
 //
 // The Decky add-on does everything that touches a game: it brings the file into RetroDECK's
-// folder, makes and keeps the Steam entry that starts it through `vistazo-launch`, and keeps the
-// saves in step with RomM. It writes a catalog beside itself and answers on a socket; this plugin
+// folder, keeps the saves in step with RomM, and its launcher (`vistazo-play`, then
+// `vistazo-launch`) starts it without Steam. It writes a catalog beside itself and answers on a socket; this plugin
 // only turns that catalog into library entries, passes the host's install asks on, and reports
 // how each download goes.
 //
@@ -166,34 +166,35 @@ export const entriesFrom = (
 	const mine = new Set<number>();
 	for (const g of catalog?.games ?? []) {
 		const sc = g.appid ? shortcuts.get(g.appid) : undefined;
-		// An entry Steam no longer has (removed by hand) can start nothing: left out.
-		if (g.appid && !sc) continue;
-		if (g.appid) mine.add(g.appid);
-		const exe = sc ? exeOf(sc.exe) : catalog?.launcher;
-		const art = g.appid
-			? gridArt(g.appid, dirs)
+		if (sc) mine.add(g.appid);
+		const grid = g.appid ? gridArt(g.appid, dirs) : {};
+		const art = Object.keys(grid).length
+			? grid
 			: g.cover && isFile(g.cover)
 				? { portrait: fileUrl(g.cover) }
 				: {};
+		const exe = catalog?.launcher || (sc ? exeOf(sc.exe) : "");
 		out.push({
 			external_id: String(g.key),
 			title: sc?.name || g.name || `RomM ${g.key}`,
-			launch: g.appid
-				? { kind: "steam_appid", value: shortcutGameId(g.appid) }
-				: {
-						kind: "exec",
-						value: "play",
-						args: [
-							{ name: "player", value: catalog?.player ?? "" },
-							{ name: "game", value: String(g.key) },
-						],
-					},
+			// Started by the add-on's own launcher, never through Steam: in a session of its own
+			// the TV gets the game alone, and the launcher keeps the save in step before and after.
+			launch: {
+				kind: "exec",
+				value: "play",
+				args: [
+					{ name: "player", value: catalog?.player ?? "" },
+					{ name: "game", value: String(g.key) },
+				],
+			},
 			...(Object.keys(art).length ? { art } : {}),
 			...(exe ? { detect: { exe } } : {}),
 			...(g.platform ? { platform: g.platform } : {}),
-			...(g.installed
-				? {}
-				: { install: { state: "missing" as const, ...(g.size ? { size_bytes: g.size } : {}) } }),
+			// "installed" is what lets the host offer to remove it.
+			install: {
+				state: g.installed ? ("installed" as const) : ("missing" as const),
+				...(g.size ? { size_bytes: g.size } : {}),
+			},
 		});
 	}
 	for (const sc of shortcuts.values()) {
@@ -253,7 +254,7 @@ export const ask = (
 	});
 
 const ASLEEP =
-	"Vistazo RomM no contesta: Steam tiene que estar abierto con Decky en el PC.";
+	"Vistazo RomM no contesta: Decky tiene que estar en marcha en el PC.";
 
 /** The host's ask for one of our games, passed on to the add-on. */
 const act = (verb: string, externalId: string, after?: (a: Answer) => void) =>

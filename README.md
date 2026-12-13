@@ -17,8 +17,12 @@ It does nothing without Vistazo installed.
 - **Punktfunk.** On a PC that streams with [Punktfunk](https://punktfunk.unom.io), its plugin in `punktfunk/` lists
   every RomM game in Punktfunk's library, downloaded or not. Choosing one that is not here on the TV downloads it
   through this add-on (its entry in Steam made first when it had none), with the download shown on the TV, and the
-  game starts once it is in. It is the same download, entry and saves as from the game's page. The plugin also lists
-  Steam's other non-Steam shortcuts, so Punktfunk's Steam plugin is set not to list them (no game shows twice).
+  game starts once it is in. It is the same download, entry and saves as from the game's page. With Steam closed,
+  the add-on opens it out of sight to make the entry and closes it again; the TV waits on «Abriendo Steam», then
+  «Preparando la descarga» until the download starts. The plugin also lists Steam's other non-Steam shortcuts, so
+  Punktfunk's Steam plugin is set not to list them (no game shows twice). A tool that tidies up after a session
+  (hardware the next game needs, say) can hold the lock `$XDG_RUNTIME_DIR/vistazo-play.hold`: a game chosen on the
+  TV meanwhile waits for it, 40 s at most.
 - **Play time.** Each session of a game played from its entry goes to RomM, with the time played (the Deck's sleep
   left out). Sessions wait on the Deck while RomM is asleep and go once it answers. It needs a token that can also
   write Roms user.

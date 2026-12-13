@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Starts, through Steam, the Vistazo RomM entry of a game Punktfunk lists by its number there.
+"""Starts the game Punktfunk lists by its number there, through Vistazo RomM's launcher, without Steam.
 
-Punktfunk runs this for a game that had no Steam entry yet when it was chosen on the TV: the
-add-on made the entry while the game downloaded, so its number in Steam is known only now. It asks
-the add-on over the socket beside it, then hands Steam the entry's link, as Punktfunk does for any
-other entry. Nothing else goes through: the only argument is a number."""
+Punktfunk runs this inside the stream's own session: the launcher (vistazo-launch, beside this)
+puts the save in step with RomM, starts the emulator, and sends the save back when it closes. The
+number Punktfunk knows is the game's (a game may have several versions in RomM): the add-on says
+which version is the one here, over the socket beside it. A game chosen while it downloads waits
+for it a little. Nothing else goes through: the only argument is a number."""
 import json
+import fcntl
 import os
 import socket
 import sys
@@ -13,19 +15,45 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SOCKET = os.path.join(HERE, "punktfunk", "vistazo.sock")
-WAIT = 30  # seconds the entry has to show up (Steam may still be writing it down)
+LAUNCHER = os.path.join(HERE, "vistazo-launch")
+WAIT = 30  # seconds the game has to be ready (its download may be finishing)
+# A lock another tool may hold to make the next game wait, as the one that tidies up after a
+# session that just ended does while it puts hardware back in shape. No file, no wait.
+HOLD = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "vistazo-play.hold")
+HOLD_WAIT = 40  # seconds at most; the game starts after that whatever the lock says
 
 
-def appid(key):
+def wait_hold():
+    """Waits while someone holds HOLD, for HOLD_WAIT seconds at most."""
+    try:
+        fd = os.open(HOLD, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        deadline = time.monotonic() + HOLD_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.5)
+    finally:
+        os.close(fd)
+
+
+def rom(key):
+    """RomM's number of the version of game `key` that is here, or 0."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(10)
             s.connect(SOCKET)
-            s.sendall((json.dumps({"ask": "appid", "key": key}) + "\n").encode())
+            s.sendall((json.dumps({"ask": "rom", "key": key}) + "\n").encode())
             line = s.makefile("rb").readline()
         answer = json.loads(line or b"{}")
-        number = answer.get("appid") if isinstance(answer, dict) else 0
-        return number if isinstance(number, int) and 0 < number < 2 ** 32 else 0
+        number = answer.get("rom_id") if isinstance(answer, dict) and answer.get("ok") else 0
+        return number if isinstance(number, int) and 0 < number < 10 ** 12 else 0
     except (OSError, ValueError):
         return 0
 
@@ -36,15 +64,15 @@ def main():
         return 2
     key = int(sys.argv[1])
     deadline = time.monotonic() + WAIT
-    found = appid(key)
+    found = rom(key)
     while not found and time.monotonic() < deadline:
         time.sleep(1)
-        found = appid(key)
+        found = rom(key)
     if not found:
-        print("vistazo-play: no Steam entry for game %d" % key, file=sys.stderr)
+        print("vistazo-play: game %d is not on this PC" % key, file=sys.stderr)
         return 1
-    # A non-Steam entry's link: its number in the top half, 0x02000000 in the bottom.
-    os.execvp("steam", ["steam", "steam://rungameid/%d" % ((found << 32) | 0x02000000)])
+    wait_hold()
+    os.execv(LAUNCHER, [LAUNCHER, str(found)])
 
 
 if __name__ == "__main__":

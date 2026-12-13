@@ -1986,6 +1986,51 @@ def test_start_save():
         # An older Decky without events: the game starts all the same.
         del decky.emit
         check("no events: still answered", run(plugin.save_before_start(61))["state"], "synced")
+
+        # Once the game has closed the launcher says so, and the save goes to RomM from here
+        # (Steam may be closing). RomM still waking up: tried again until it answers.
+        waits = main.SAVE_AFTER_WAITS
+        main.SAVE_AFTER_WAITS = (0, 0.2, 0.2, 0.2)
+        write(b"played on the TV")
+        sent = len(romm.uploads)
+        asleep = [2]
+        real = main._romm_save
+
+        def waking(*args):
+            if asleep[0]:
+                asleep[0] -= 1
+                return None, "unreachable"
+            return real(*args)
+
+        main._romm_save = waking
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(5)
+            c.connect(main.LAUNCH_SOCKET)
+            c.sendall(b"61 ended\n")
+            answer = c.recv(64)
+        check("the launcher is answered at once", answer, b"asked\n")
+        for _ in range(50):
+            if not main._after:
+                break
+            time.sleep(0.1)
+        check("sent once RomM woke", (asleep[0], len(romm.uploads) - sent, romm.saves[-1]["data"]), (0, 1, b"played on the TV"))
+        check("not one of its games", run(plugin.save_after_end(999)), {"state": "game"})
+
+        # Started again before the next try: left to that game's own end.
+        write(b"played on the TV, then started again")
+        asleep[0] = 1
+        main.SAVE_AFTER_WAITS = (0, 0.5)
+        sent = len(romm.uploads)
+        check("asked", run(plugin.save_after_end(61)), {"state": "asked"})
+        time.sleep(0.2)
+        main._released[6100] = time.monotonic()
+        for _ in range(50):
+            if not main._after:
+                break
+            time.sleep(0.1)
+        check("started again: nothing sent", len(romm.uploads) - sent, 0)
+        main._romm_save = real
+        main.SAVE_AFTER_WAITS = waits
         run(plugin._unload())
         check("socket gone when unloaded", os.path.exists(main.LAUNCH_SOCKET), False)
         run(plugin._main())
@@ -3201,6 +3246,12 @@ def test_punktfunk():
         told.append(args)
 
     decky.emit = emit
+    # Steam is open, as on a Deck, until the checks that close it: never the real one here.
+    real_steam = (main._steam_running, main._steam_open, main._steam_close, main.PF_STEAM_WAIT, main.PF_STEAM_LINGER)
+    steam = []
+    main._steam_running = lambda: True
+    main._steam_open = lambda: steam.append("open") or True
+    main._steam_close = lambda wait=True: steam.append("close")
     # Two versions of one game (RomM's siblings) and a game with no entry in Steam yet.
     romm.roms[90] = rom(90, "Tele.nds", sibling_roms=[{"id": 92}])
     romm.roms[92] = rom(92, "Tele (Es).nds", sibling_roms=[{"id": 90}])
@@ -3245,6 +3296,20 @@ def test_punktfunk():
         main._pf_refresh()
         check("the catalog leaves an idle RomM alone", romm.calls[before:], [])
         check("its own reading is not someone's use", main._romm_asked["at"], None)
+        # Asked to: read again at the next look, with nobody using RomM.
+        check("a refresh is taken", ask(ask="refresh"), {"ok": True})
+        main._pf_refresh()
+        check("the catalog reads RomM when asked to", any("/api/roms" in c[1] for c in romm.calls[before:]), True)
+        before = len(romm.calls)
+        main._pf_refresh()
+        check("and only once", romm.calls[before:], [])
+        # The add-on starting with a catalog kept from last time: read once, to list what is new.
+        main._pf.update(groups=main._pf_groups_kept(), read=0.0)
+        main._pf_refresh()
+        check("the catalog reads RomM when the add-on starts", any("/api/roms" in c[1] for c in romm.calls[before:]), True)
+        main._romm_asked["at"] = None
+        main._pf["read"] = time.monotonic() - main.PF_LIBRARY_EVERY - 1
+        before = len(romm.calls)
         # Someone just used RomM: the reading is due again.
         main._romm_asked["at"] = time.monotonic()
         main._pf_refresh()
@@ -3268,20 +3333,22 @@ def test_punktfunk():
         check("asked again: already there", ask(ask="install", key=90), {"ok": True, "installed": True})
         check("its Steam entry", ask(ask="appid", key=90), {"ok": True, "appid": 9000})
 
-        # The program Punktfunk runs for a game whose entry is new hands Steam the entry's link.
+        check("the version here, to start", ask(ask="rom", key=90), {"ok": True, "rom_id": 92})
+        check("not here: nothing to start", ask(ask="rom", key=91), {"ok": False, "rom_id": 0})
+
+        # The program Punktfunk runs starts the version here through the add-on's launcher,
+        # without Steam (here a stand-in that writes down what it was given).
         main._install_launcher()
         check("player installed", mode(main.PLAYER), 0o700)
-        fake_bin = os.path.join(TMP, "steam-bin")
-        os.makedirs(fake_bin)
-        steam_log = os.path.join(TMP, "steam.log")
-        with open(os.path.join(fake_bin, "steam"), "w") as f:
-            f.write("#!/bin/sh\necho \"$@\" > %s\n" % steam_log)
-        os.chmod(os.path.join(fake_bin, "steam"), 0o755)
-        env = {"PATH": fake_bin + ":/usr/bin:/bin", "HOME": HOME}
+        launch_log = os.path.join(TMP, "launch.log")
+        with open(main.LAUNCHER, "w") as f:
+            f.write("#!/bin/sh\necho \"$@\" > %s\n" % launch_log)
+        os.chmod(main.LAUNCHER, 0o700)
+        env = {"PATH": "/usr/bin:/bin", "HOME": HOME}
         started = subprocess.run([main.PLAYER, "90"], env=env, timeout=20)
-        with open(steam_log) as f:
-            check("Steam handed the entry's link", (started.returncode, f.read().strip()),
-                  (0, "steam://rungameid/%d" % ((9000 << 32) | 0x02000000)))
+        with open(launch_log) as f:
+            check("the launcher given the game's version", (started.returncode, f.read().strip()), (0, "92"))
+        main._install_launcher()
         check("only a number goes through", subprocess.run([main.PLAYER, "9;id"], env=env, timeout=20,
                                                            stderr=subprocess.DEVNULL).returncode, 2)
 
@@ -3308,6 +3375,63 @@ def test_punktfunk():
         main._pf["adding"][91] = {"since": time.monotonic() - main.PF_ADD_WAIT - 1, "why": "", "size": 1}
         check("Steam too late", row(91)["error"], main.PF_WHY["late"])
         main._pf["adding"].clear()
+        # The entry made, its download not started yet (the frontend files the entry first): the
+        # TV keeps waiting, since a game missing from the list is one Punktfunk calls cancelled.
+        check("install without an entry, again", ask(ask="install", key=91), {"ok": True})
+        check("its entry is made", run(plugin.game_take(9001, 91))["ok"], True)
+        check("the TV keeps waiting for its download", (row(91)["state"], row(91)["phase"]),
+              ("queued", "Preparando la descarga"))
+        main._pf["adding"][91]["made"] -= main.PF_ADD_WAIT + 1
+        check("but not forever", (row(91), 91 in main._pf["adding"]), (None, False))
+        check("its entry let go", run(plugin.game_release(9001))["ok"], True)
+        main._pf["adding"].clear()
+        check("Steam open: never opened by the add-on", steam, [])
+
+        def settled(what, timeout=10):
+            end = time.monotonic() + timeout
+            while not what() and time.monotonic() < end:
+                time.sleep(0.05)
+            return what()
+
+        # Steam closed (a PC that shows its games through Punktfunk): the add-on opens it out of
+        # sight, asks for the entry once the frontend is in it, and closes it after the last one.
+        main._steam_running = lambda: False
+        main.PF_STEAM_LINGER = 0
+        before = len(told)
+        check("install with Steam closed", ask(ask="install", key=91), {"ok": True})
+        check("Steam is opened", steam, ["open"])
+        check("nobody is asked yet", len(told), before)
+        check("the TV sees Steam opening", (row(91)["state"], row(91)["phase"]), ("queued", "Abriendo Steam"))
+        check("asked twice, opened once", (ask(ask="install", key=91), steam), ({"ok": True}, ["open"]))
+        main._pf["adding"][91]["since"] -= main.PF_ADD_WAIT + 1
+        check("Steam opening is not Steam being late", row(91)["state"], "queued")
+        run(plugin.romm_status())  # the frontend, loaded in the Steam just opened
+        check("the frontend is asked once it is there", settled(lambda: len(told) > before), True)
+        check("for that game, once", told[before:], [("vistazo_romm_add", 91, [91], "Game 91")])
+        check("the TV sees the entry coming", row(91)["phase"], "Creando la entrada en Steam")
+        check("Steam stays open for it", steam, ["open"])
+        run(plugin.punktfunk_added(91, "steam"))
+        check("closed after the last entry", settled(lambda: steam == ["open", "close"]), True)
+        check("its watch is over", settled(lambda: main._steam["task"] is None), True)
+        main._pf["adding"].clear()
+
+        # A Steam that never comes up with the frontend in it: the TV is told, and it is closed.
+        del steam[:]
+        main.PF_STEAM_WAIT = 0
+        check("install with a Steam that never comes", ask(ask="install", key=91), {"ok": True})
+        check("the TV is told", until(91, ("failed",))["error"], main.PF_WHY["late"])
+        check("and that Steam closed", settled(lambda: steam == ["open", "close"]), True)
+        check("its watch is over too", settled(lambda: main._steam["task"] is None), True)
+        main._pf["adding"].clear()
+
+        # A Steam that cannot be opened (no gamescope, say): asked as before.
+        del steam[:]
+        main._steam_open = lambda: False
+        before = len(told)
+        check("install with no way to open Steam", ask(ask="install", key=91), {"ok": True})
+        check("the frontend is asked all the same", len(told), before + 1)
+        check("nothing was opened", steam, [])
+        main._pf["adding"].clear()
 
         # Nothing that is not a game of the add-on's.
         check("unknown game", ask(ask="install", key=4242)["ok"], False)
@@ -3317,6 +3441,7 @@ def test_punktfunk():
         if server is not None:
             loop.call_soon_threadsafe(server.close)
         del decky.emit
+        (main._steam_running, main._steam_open, main._steam_close, main.PF_STEAM_WAIT, main.PF_STEAM_LINGER) = real_steam
         run(plugin.game_release(9000))
         main._jobs.pop(9000, None)
         for n in (90, 91, 92):
