@@ -1387,6 +1387,64 @@ sys.exit(code)
 """
 
 
+def test_launcher_dolphin_extra():
+    """Options left in the runtime folder reach Dolphin for Wii games only, and only -C ones."""
+    os.makedirs(os.path.join(ROMS, "wii"), exist_ok=True)
+    wii = os.path.join(ROMS, "wii", "Wii Sports.rvz")
+    gc = os.path.join(ROMS, "gc", "Melee.rvz")
+    os.makedirs(os.path.dirname(gc), exist_ok=True)
+    for game in (wii, gc):
+        with open(game, "wb") as f:
+            f.write(b"rom")
+    dolphin = "env QT_QPA_PLATFORM=xcb %EMULATOR_DOLPHIN% -b -e %ROM%"
+    with open(main.LAUNCH_FILE) as f:
+        kept = f.read()
+    with open(main.LAUNCH_FILE, "w") as f:
+        json.dump({"20": {"path": wii, "emulator": dolphin}, "21": {"path": gc, "emulator": dolphin},
+                   "22": {"path": wii, "emulator": "%EMULATOR_RETROARCH% -L x %ROM%"}}, f)
+    fake_bin = os.path.join(TMP, "extra-bin")
+    os.makedirs(fake_bin)
+    seen = os.path.join(TMP, "extra-args.json")
+    with open(os.path.join(fake_bin, "flatpak"), "w") as f:
+        f.write("#!/usr/bin/python3\nimport json, sys\njson.dump(sys.argv[1:], open(%r, 'w'))\n" % seen)
+    os.chmod(os.path.join(fake_bin, "flatpak"), 0o755)
+    runtime = os.path.join(TMP, "xdg-runtime")
+    os.makedirs(runtime, mode=0o700)
+    extra = os.path.join(runtime, "vistazo-dolphin-extra")
+    env = {"PATH": fake_bin + ":/usr/bin:/bin", "HOME": HOME, "XDG_RUNTIME_DIR": runtime}
+    xbox = "-C Dolphin.BluetoothPassthrough.Enabled=False -C Wiimote.Wiimote1.Source=1"
+
+    def command(number, text=None, mode=0o600):
+        if os.path.exists(extra):
+            os.remove(extra)
+        if text is not None:
+            with open(extra, "w") as f:
+                f.write(text)
+            os.chmod(extra, mode)
+        done = subprocess.run([main.LAUNCHER, number], env=env, capture_output=True, text=True)
+        check("launcher ran (%s)" % number, done.returncode, 0)
+        with open(seen) as f:
+            args = json.load(f)
+        os.remove(seen)
+        return args[3] if args[2] == "-e" else None
+
+    with_xbox = "env QT_QPA_PLATFORM=xcb %EMULATOR_DOLPHIN% " + xbox + " -b -e %ROM%"
+    check("no file: Dolphin as always", command("20"), dolphin)
+    check("Wii game gets the options", command("20", xbox + "\n"), with_xbox)
+    check("GameCube game does not", command("21", xbox + "\n"), dolphin)
+    check("another emulator does not", command("22", xbox + "\n"), "%EMULATOR_RETROARCH% -L x %ROM%")
+    check("loose file not used", command("20", xbox + "\n", 0o666), dolphin)
+    for bad in ("-C Dolphin.Core.X=1; touch /tmp/x", "-C Dolphin.Core.X=$(id)", "-b", "-C",
+                "-C Dolphin.Core=1", "--exec x", "", "-C Dolphin.Core.X=a b"):
+        check("refused %r" % bad, command("20", bad), dolphin)
+    if os.path.exists(extra):
+        os.remove(extra)
+    with open(main.LAUNCH_FILE, "w") as f:
+        f.write(kept)
+    for game in (wii, gc):
+        os.remove(game)
+
+
 def test_launcher_stop():
     game = os.path.join(ROMS, "nds", "Stop.nds")
     with open(game, "wb") as f:
@@ -3460,6 +3518,7 @@ try:
     test_steamgriddb()
     test_sgdb_shared()
     test_launcher()
+    test_launcher_dolphin_extra()
     test_launcher_stop()
     test_download()
     test_archive()
