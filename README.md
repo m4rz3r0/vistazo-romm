@@ -93,9 +93,11 @@ It does nothing without Vistazo installed.
 
 ## Settings
 
-In Vistazo's settings, under RomM, or in the add-on's own panel, by topic: **Connection**, **This game** (with a game's
-page open), **Library**, **Saves and BIOS**, **Controls**, **Pictures** and **Upkeep** (shown only when there is
-something to tidy up). Games by Vistazo and keeping saves in step are always on.
+In Vistazo's settings, under RomM, or in the add-on's own panel, by topic: **Connection**, **This game** (with a RomM
+game's page open), **Library**, **Saves and BIOS**, **Controls**, **Pictures** and **Upkeep** (says so when there is
+nothing to tidy up). Each group opens on its own, one at a time. Until the device is paired with RomM, *This game*,
+*Library* and *Saves and BIOS* stay hidden. Disconnecting asks first: it removes only the key, and games and saves stay.
+Games by Vistazo and keeping saves in step are always on.
 
 ## Connecting to RomM
 
