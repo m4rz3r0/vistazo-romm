@@ -35,6 +35,8 @@ const es = {
     : a === "invalid" ? "No es una dirección: empieza por https:// o http://."
     : "No se pudo guardar.",
   rommPair: "Conectar con RomM",
+  noMaintenance: "No hay tareas pendientes.",
+  unlinkWarning: "Se eliminará la clave de este equipo y tendrás que volver a emparejarlo. Se conservarán los juegos y las partidas.",
   rommUnlink: "Desconectar",
   rommPairSteps:
     "En RomM, en Ajustes › Client API Tokens, crea una clave con solo el permiso Me (read y write) y pulsa «Emparejar dispositivo». Escribe aquí el código que aparece: caduca en un minuto.",
@@ -291,6 +293,8 @@ const en: typeof es = {
     : a === "invalid" ? "Not an address: it starts with https:// or http://."
     : "It could not be saved.",
   rommPair: "Connect to RomM",
+  noMaintenance: "Nothing to clean up.",
+  unlinkWarning: "This removes the key from this device. You will need to pair it again. Your games and saves will stay here.",
   rommUnlink: "Disconnect",
   rommPairSteps:
     "In RomM, under Settings › Client API Tokens, create a token with only the Me permission (read and write) and press “Pair device”. Type the code it shows here: it expires in a minute.",

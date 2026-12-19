@@ -1,4 +1,4 @@
-import { ButtonItem, ConfirmModal, DropdownItem, PanelSection, PanelSectionRow, TextField, ToggleField, showModal } from "@decky/ui";
+import { Field, ButtonItem, ConfirmModal, DropdownItem, PanelSection, PanelSectionRow, TextField, ToggleField, showModal } from "@decky/ui";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "./i18n";
 import { GameState, RommCollection, Version, busyJob, gameEmulators, setEmulator, cancelOwn, clearGone, goneOwn, pauseOwn, playState, gameVersions, running, switchVersion, TenderGame, addOwn, rommCollections, turnCollection, giveBackTender, takeOverTender, tenderGames, tenderOn, clearLostOwn, dropNotInstalled, gameState, loadOwned, lostOwn, onOwnChange, ownedApp, ownedRom, removeOwn, retryOwn, syncLibrary } from "./own";
@@ -12,53 +12,87 @@ import { LANGUAGES, setPreferredLanguage, usePreferredLanguage } from "./setting
 
 declare const appStore: any;
 
-// The add-on's rows, shown inside Vistazo's settings and in its own Quick Access panel, by topic:
-// the connection first, then the game whose page is open, the library, saves and BIOS, controls,
-// pictures, and last what is left to tidy up. A group with nothing to show today (no game page open,
-// nothing to tidy) hides whole, title included. Steam's buttons carry no tabindex, so anything
-// that can take focus counts: a button, an input or one of Steam's Focusable elements.
+// A collapsed group must unmount its actions. Steam's navigation tree can still
+// select a button inside a CSS-hidden parent, even when it occupies no space.
 export function Settings() {
+  const [expanded, setExpanded] = useState("");
+  const linked = useRomm() === "linked";
+  const [game, setGame] = useState(openGame);
+  useEffect(() => {
+    if (!linked) return;
+    const read = () => setGame(openGame());
+    loadOwned().then(read);
+    const timer = setInterval(() => {
+      const now = openGame();
+      setGame((was) => was.appid === now.appid && was.romId === now.romId ? was : now);
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [linked]);
   return (
-    <>
-      <style>{`.vr-group:not(:has(button, input, select, .Focusable, [tabindex])) { display: none; }`}</style>
-      <Group title={t.groupConnection}>
+    <PanelSection title="RomM">
+      <style>{`
+        .vr-group .vr-title { min-height: 24px; align-items: center; }
+        .vr-group .vr-title.gpfocus { background: transparent !important; }
+        .vr-maintenance:has(:is(button, input, select, .Focusable, [tabindex])) + .vr-empty { display: none; }
+      `}</style>
+      <Group expanded={expanded} select={setExpanded} title={t.groupConnection}>
         <ServerRow />
         <RommRow games />
         <PlayRow />
         <DeviceRow />
       </Group>
-      <Group title={t.groupThisGame}>
-        <OwnRow />
-      </Group>
-      <Group title={t.groupLibrary}>
-        <LibraryRow />
-        <CollectionsRow />
-        <LanguageRow />
-      </Group>
-      <Group title={t.groupSaves}>
-        <PanelSectionRow>
-          <div style={{ fontSize: 12, lineHeight: 1.45, opacity: 0.7 }}>{t.savesDesc}</div>
-        </PanelSectionRow>
-        <BiosRow />
-      </Group>
-      <Group title={t.groupControls}>
+      {linked && !!game.romId && (
+        <Group expanded={expanded} select={setExpanded} title={t.groupThisGame}>
+          <OwnRow />
+        </Group>
+      )}
+      {linked && (
+        <Group expanded={expanded} select={setExpanded} title={t.groupLibrary}>
+          <LibraryRow />
+          <CollectionsRow />
+          <LanguageRow />
+        </Group>
+      )}
+      {linked && (
+        <Group expanded={expanded} select={setExpanded} title={t.groupSaves}>
+          <PanelSectionRow>
+            <div style={{ fontSize: 12, lineHeight: 1.45, opacity: 0.7 }}>{t.savesDesc}</div>
+          </PanelSectionRow>
+          <BiosRow />
+        </Group>
+      )}
+      <Group expanded={expanded} select={setExpanded} title={t.groupControls}>
         <InputRows />
       </Group>
-      <Group title={t.groupPictures}>
+      <Group expanded={expanded} select={setExpanded} title={t.groupPictures}>
         <SgdbRow />
       </Group>
-      <Group title={t.groupTidy}>
-        <TenderRow />
-        <LostRow />
-        <GoneRow />
+      <Group expanded={expanded} select={setExpanded} title={t.groupTidy}>
+        <div className="vr-maintenance">
+          <TenderRow />
+          <LostRow />
+          <GoneRow />
+        </div>
+        <div className="vr-empty">{t.noMaintenance}</div>
       </Group>
-    </>
+    </PanelSection>
   );
 }
-function Group({ title, children }: { title: string; children: any }) {
+
+function Group({ title, children, expanded, select }: {
+  title: string; children: React.ReactNode; expanded: string; select: (title: string) => void;
+}) {
+  const open = expanded === title;
+  const toggle = () => select(open ? "" : title);
   return (
     <div className="vr-group">
-      <PanelSection title={title}>{children}</PanelSection>
+      <PanelSectionRow>
+        <Field className="vr-title" focusable highlightOnFocus label={title} bottomSeparator="none"
+          onActivate={toggle} onClick={toggle}>
+          <span aria-expanded={open} style={{ opacity: 0.65 }}>{open ? "−" : "+"}</span>
+        </Field>
+      </PanelSectionRow>
+      {open && <div className="vr-options">{children}</div>}
     </div>
   );
 }
@@ -534,7 +568,14 @@ function RommRow({ games }: { games: boolean }) {
         description={description}
         onClick={() => {
           heard(null);
-          if (linked) unlinkRomm();
+          if (linked) showModal(
+            <ConfirmModal
+              strTitle={t.rommUnlink}
+              strDescription={t.unlinkWarning}
+              strOKButtonText={t.rommUnlink}
+              onOK={() => void unlinkRomm()}
+            />,
+          );
           else showModal(<PairModal games={games} onAnswer={heard} />);
         }}
       >
