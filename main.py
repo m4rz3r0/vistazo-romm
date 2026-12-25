@@ -291,6 +291,11 @@ LAUNCHER_SOURCE = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "vistazo-launch")
 # launcher waits a little longer than LAUNCH_WAIT, after which no save is replaced any more.
 LAUNCH_SOCKET = os.path.join(RUNTIME, "launch.sock")
 LAUNCH_WAIT = 20
+# Started from the TV nobody sees a notice nor can answer one, so a RomM that is waking up is
+# waited for instead: past a minute is usual when it is started on demand.
+LAUNCH_WAIT_UNSEEN = 150
+LAUNCH_WAIT_AWAY = 30  # the same when it is out of reach altogether (no internet, say)
+LAUNCH_AGAIN = 3  # seconds between tries meanwhile
 _launch_server = [None]
 _released = {}  # appid -> when (time.monotonic()) its launcher was last told to go on and start it
 # After a game ends its save is sent to RomM from here, tried again while RomM cannot be
@@ -488,6 +493,7 @@ def _install_launcher():
     """The launcher beside its list (and, where Punktfunk is, the program it starts games with)."""
     if _pf_on():
         _install_program(PLAYER_SOURCE, PLAYER)
+        _install_program(WAITER_SOURCE, WAITER)
     return _install_program(LAUNCHER_SOURCE, LAUNCHER)
 
 
@@ -1650,6 +1656,7 @@ def _installed_path(options, rom):
 # RomM keeps the saves of a game in a named slot, each upload a new version; this uses the same
 # slot and the same name for the emulator as Tender does, so both see the same saves.
 SAVE_SLOT = "autosave"
+SAVE_ASIDE = "conflict"  # where a save goes that must not pass for the newest (see _sync_save)
 SAVE_VERSIONS = 10  # how many RomM keeps in the slot
 SAVE_COPIES = 10  # how many copies of a replaced save stay on the Deck, per game
 SAVE_COPIES_DIR = ".vistazo-backup"
@@ -2028,6 +2035,45 @@ def _when(text):
         return 0
 
 
+def _waking():
+    """Whether RomM is behind a server that answers for it while it starts (its proxy's 502 to
+    504), rather than out of reach."""
+    server = _server()
+    return bool(server) and _request(server, "GET", "/api/heartbeat")[0] in (502, 503, 504)
+
+
+# While a game is open nothing is asked of RomM, and one that sleeps when nobody asks would be off
+# when the save is sent back. The launcher says every two minutes that the game goes on, and RomM's
+# address is asked with "in_use", the minutes it is still needed: RomM ignores it, and what
+# puts it to sleep may read it (alfred, in the author's house, shows it as in use).
+IN_USE = 5  # minutes
+
+
+def _keep_awake():
+    """Tells RomM's server that a game is being played. Not a use of RomM for the catalog's
+    sake (see _romm_asked): it would read RomM all through the game."""
+    server, _ = _games_key()
+    if not server:
+        return
+    _quiet.on = True
+    try:
+        _request(server, "GET", "/api/heartbeat?in_use=%d" % IN_USE)
+    finally:
+        _quiet.on = False
+
+
+def _same_version(save, last):
+    """Whether RomM's `save` is still the one remembered in `last`. By its number and what it
+    holds: its date will not do, since RomM answers an upload with the microseconds and later,
+    read from its database, without them. Only a save without a hash is told by its date."""
+    if _number(save.get("id")) != last.get("server_id"):
+        return False
+    now, then = _text(save.get("content_hash")).lower(), _text(last.get("server_hash")).lower()
+    if now and then:
+        return now == then
+    return abs(_when(save.get("updated_at")) - _when(last.get("server_updated_at"))) <= 1
+
+
 def _romm_save(server, key, rom_id, kind, stem):
     """RomM's newest save of this game for this emulator: (the save or None, None) or (None, why)."""
     status, saves = _request(server, "GET", "/api/saves?rom_id=%d&slot=%s" % (rom_id, SAVE_SLOT), key["token"])
@@ -2200,7 +2246,7 @@ def _put_folder(path, raw):
         raise
 
 
-def _send_save(server, key, rom_id, kind, path, name=""):
+def _send_save(server, key, rom_id, kind, path, name="", slot=SAVE_SLOT):
     """Sends the save to RomM as a new version in the slot. Returns RomM's record of it."""
     if kind[3]:
         content = _zip_folder(path)
@@ -2219,7 +2265,7 @@ def _send_save(server, key, rom_id, kind, path, name=""):
         + content + ("\r\n--%s--\r\n" % edge).encode("ascii")
     )
     query = "/api/saves?rom_id=%d&emulator=%s&slot=%s&autocleanup=true&autocleanup_limit=%d" % (
-        rom_id, urllib.parse.quote(kind[0], safe=""), SAVE_SLOT, SAVE_VERSIONS)
+        rom_id, urllib.parse.quote(kind[0], safe=""), slot, SAVE_VERSIONS)
     status, reply = _device_save_post(server, key, query, (body, "multipart/form-data; boundary=" + edge))
     if status == 401:
         _forget_key()
@@ -2233,7 +2279,9 @@ def _send_save(server, key, rom_id, kind, path, name=""):
 def _sync_save(server, key, game, choice="", deadline=None, late=None):
     """Brings one game's save in step with RomM. Returns ({"state": ...}, what to remember).
     States: "synced" (nothing to do), "sent", "brought", "none" (no save anywhere yet),
-    "conflict" (both changed: nothing touched; `choice` "deck" or "romm" settles it), or why it
+    "conflict" (both changed: nothing touched; `choice` "deck" or "romm" settles it, and "aside"
+    puts the save here in a slot of its own in RomM, where it is safe and RomM's newest stays the
+    newest: this one may come from an older save), or why it
     could not be done ("unsupported", "not-installed", "layout", "unreachable", "refused",
     "disk", "save"). A save is not replaced after `deadline` (time.monotonic()), nor once `late()`
     says so: the game is being started then, and its emulator may already be reading the save
@@ -2294,22 +2342,24 @@ def _sync_save(server, key, game, choice="", deadline=None, late=None):
             return bring()
         if not theirs:
             return send()
-        same_as_theirs = mine == _text(theirs.get("content_hash")).lower() or (
-            mine == last.get("hash") and _number(theirs.get("id")) == last.get("server_id")
-            and _text(theirs.get("updated_at")) == last.get("server_updated_at"))
-        if same_as_theirs:
+        theirs_changed = not _same_version(theirs, last)
+        if mine == _text(theirs.get("content_hash")).lower() or (mine == last.get("hash") and not theirs_changed):
             return remember(theirs, "synced")
         if choice == "romm":
             return bring()
         if choice == "deck":
             return send()
         mine_changed = mine != last.get("hash")
-        theirs_changed = _number(theirs.get("id")) != last.get("server_id") or _text(theirs.get("updated_at")) != last.get("server_updated_at")
         if last and not mine_changed and theirs_changed:
             return bring()
         if last and mine_changed and not theirs_changed:
             return send()
-        return {"state": "conflict", "deck": int(_save_mtime(path, kind) / 1e9), "romm": int(_when(theirs.get("updated_at")))}, None
+        out = {"state": "conflict", "deck": int(_save_mtime(path, kind) / 1e9), "romm": int(_when(theirs.get("updated_at")))}
+        if choice == "aside":
+            if not isinstance(game.get("saves"), dict) or mine != game["saves"].get("aside"):
+                _send_save(server, key, rom_id, kind, path, name, SAVE_ASIDE)
+            out["aside"] = mine
+        return out, None
     except _Stop as stop:
         return {"state": str(stop)}, None
     except OSError as e:
@@ -2902,6 +2952,8 @@ PF_COVERS = os.path.join(PF_DIR, "covers")
 # What Punktfunk runs to start a game whose Steam entry did not exist yet when it was chosen.
 PLAYER = os.path.join(RUNTIME, "vistazo-play")
 PLAYER_SOURCE = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "vistazo-play")
+WAITER = os.path.join(RUNTIME, "vistazo-wait")  # the screen the launcher shows on the TV meanwhile
+WAITER_SOURCE = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "vistazo-wait")
 PF_LIBRARY_EVERY = 600  # seconds between two readings of RomM's library, and how long a use counts
 PF_LOOK_EVERY = 3  # seconds between two looks at whether the catalog changed
 PF_ADD_WAIT = 60  # seconds Steam has to make the entry of a game asked for from the TV
@@ -3566,6 +3618,8 @@ class Plugin:
                 if record:
                     saves["main"] = record
                 saves["state"] = out["state"]
+                if out.get("aside"):
+                    saves["aside"] = out["aside"]
                 kept["saves"] = saves
                 _write_games(data)
         return out
@@ -4435,66 +4489,109 @@ class Plugin:
             choice = _read_layouts().get(_text(game.get("system")), "")
         return {"ok": True, "url": _layout_url(choice) if choice else ""}
 
-    async def save_before_start(self, rom_id):
+    async def save_before_start(self, rom_id, unseen=False, tell=None):
         """The launcher asks this right before it starts a game (see _launch_asked): the save is
         brought in step with RomM while the emulator is not yet running. Answers the state, and
         tells the frontend, which says on screen what the player should know (a newer save was
-        brought; RomM could not be asked; both changed)."""
+        brought; RomM could not be asked; both changed). `unseen`: from the TV, where a RomM that is
+        waking up is waited for, so the game does not start on an old save; `tell` hears "waking"
+        or "away" at each try, and the player may stop waiting (save_go)."""
         appid = _launch_appid(rom_id)
         if not appid:
             return {"state": "game"}
-        deadline = time.monotonic() + LAUNCH_WAIT
+        began = time.monotonic()
+        deadline = began + (LAUNCH_WAIT_UNSEEN if unseen else LAUNCH_WAIT)
         try:
             # Another look at this save may be under way (its page was just opened): waited for,
             # so the game starts on what it leaves. Past the wait it must not replace the save.
             while appid in _saving and time.monotonic() < deadline:
                 await asyncio.sleep(0.1)
             out = await self._save_sync(appid, "", deadline)
+            while unseen and out["state"] == "unreachable":
+                waking = await asyncio.get_running_loop().run_in_executor(None, _waking)
+                if tell:
+                    tell("waking" if waking else "away")
+                if time.monotonic() + LAUNCH_AGAIN > (deadline if waking else min(deadline, began + LAUNCH_WAIT_AWAY)):
+                    break
+                await asyncio.sleep(LAUNCH_AGAIN)
+                if _released.get(appid, 0.0) > began:
+                    return {"state": "go"}  # the player did not wait: the game may be running already
+                out = await self._save_sync(appid, "", deadline)
         finally:
             # From here the launcher starts the emulator: whatever began before may replace nothing.
-            _released[appid] = time.monotonic()
+            if _released.get(appid, 0.0) <= began:
+                _released[appid] = time.monotonic()
         try:
             await decky.emit("vistazo_romm_start_save", appid, out["state"])
         except Exception as e:  # an older Decky without events: the game starts all the same
             decky.logger.warning("Start notice not sent: %s", e)
         return out
 
-    async def save_after_end(self, rom_id):
-        """The launcher says this once the emulator has closed: the save it left goes to RomM from
-        here, without Steam, which may be closing too (a stream stopped from the TV ends its
-        session). RomM may be waking up meanwhile, so it is tried again for a while. Answers at
-        once ("asked"); the upload goes on alone."""
+    async def save_go(self, rom_id):
+        """The player opens the game without waiting for its save: from now on none is replaced.
+        One being put in place right now is let finish first."""
         appid = _launch_appid(rom_id)
         if not appid:
             return {"state": "game"}
-        task = asyncio.get_running_loop().create_task(self._save_after(appid, time.monotonic()))
+        now = _released[appid] = time.monotonic()
+        while appid in _saving and time.monotonic() < now + 5:
+            await asyncio.sleep(0.05)
+        return {"state": "go"}
+
+    async def save_after_end(self, rom_id, unseen=False):
+        """The launcher says this once the emulator has closed: the save it left goes to RomM from
+        here, without Steam, which may be closing too (a stream stopped from the TV ends its
+        session). RomM may be waking up meanwhile, so it is tried again for a while. Answers at
+        once ("asked"); the upload goes on alone. `unseen`: it was played where no notice of
+        Vistazo's is seen (the TV), so nobody is there to settle a conflict: the save is put aside
+        in RomM then, never over the newest there, until the player chooses on the game's page."""
+        appid = _launch_appid(rom_id)
+        if not appid:
+            return {"state": "game"}
+        task = asyncio.get_running_loop().create_task(self._save_after(appid, time.monotonic(), unseen))
         _after.add(task)
         task.add_done_callback(_after.discard)
         return {"state": "asked"}
 
-    async def _save_after(self, appid, ended):
+    async def _save_after(self, appid, ended, unseen=False):
         out = {"state": "game"}
         for wait in SAVE_AFTER_WAITS:
             await asyncio.sleep(wait)
             if _released.get(appid, 0.0) > ended:
                 return {"state": "again"}  # started again: its own end sends the save then
-            out = await self._save_sync(appid)
+            out = await self._save_sync(appid, "aside" if unseen else "")
             if out["state"] not in ("unreachable", "busy"):
                 break
-        decky.logger.info("Save after the game %s ended: %s", appid, out["state"])
+        decky.logger.info("Save after the game %s ended: %s%s", appid, out["state"], " (put aside in RomM)" if out.get("aside") else "")
         return out
 
+    async def save_playing(self, rom_id):
+        """The launcher says this now and then while the game is open. Answers at once."""
+        if not _launch_appid(rom_id):
+            return {"state": "game"}
+        asyncio.get_running_loop().run_in_executor(None, _keep_awake)
+        return {"state": "asked"}
+
     async def _launch_asked(self, reader, writer):
-        """One line from the launcher over its socket: a game's number in RomM before it starts,
-        answered with the state of its save once it is in step (or could not be); or the number
-        and "ended" once it has closed, answered at once while its save goes to RomM."""
+        """One line from the launcher over its socket: a game's number in RomM before it starts
+        (and "unseen" when from the TV, told how it goes meanwhile; "go" when the player there
+        would not wait),
+        answered with the state of its save once it is in step (or could not be); "playing" now and
+        then while it is open; or the number
+        and "ended" once it has closed ("ended unseen" when played on the TV), answered at once
+        while its save goes to RomM."""
         try:
             line = await asyncio.wait_for(reader.readline(), 2)
             asked = line.decode("ascii", "ignore").split()
-            if len(asked) == 2 and asked[1] == "ended":
-                out = await self.save_after_end(asked[0])
+            if asked[1:] == ["go"]:
+                out = await self.save_go(asked[0])
+            elif asked[1:] == ["playing"]:
+                out = await self.save_playing(asked[0])
+            elif asked[1:] in (["ended"], ["ended", "unseen"]):
+                out = await self.save_after_end(asked[0], len(asked) == 3)
             else:
-                out = await self.save_before_start(asked[0] if len(asked) == 1 else "")
+                out = await self.save_before_start(asked[0] if asked[1:] in ([], ["unseen"]) else "", len(asked) == 2,
+                                                   lambda word: writer.write(word.encode("ascii") + b"\n"))
             writer.write((_text(out.get("state")) + "\n").encode("ascii", "ignore"))
             await writer.drain()
         except Exception as e:
@@ -4704,6 +4801,7 @@ class Plugin:
                 _pf["server"] = await asyncio.start_unix_server(self._pf_asked, path=PF_SOCKET)
                 os.chmod(PF_SOCKET, 0o600)
                 _install_program(PLAYER_SOURCE, PLAYER)
+                _install_program(WAITER_SOURCE, WAITER)
                 _pf["task"] = asyncio.get_running_loop().create_task(self._pf_loop())
                 # A Steam left open out of sight by the add-on's last run: nobody is using it.
                 asyncio.get_running_loop().run_in_executor(None, _steam_close)

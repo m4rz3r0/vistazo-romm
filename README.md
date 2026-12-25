@@ -64,11 +64,17 @@ It does nothing without Vistazo installed.
 - **Save games** (DS and Wii for now). When a game played from its Vistazo entry closes, its save goes
   to RomM; a newer one on RomM is brought only when the Deck's has not changed, and only after keeping a copy of it.
   When both changed, nothing is touched until you choose on the game's page. A short notice says what happened.
+  From the TV with Punktfunk, where those notices are not seen, a RomM that is waking up is waited for before the game
+  starts (up to two and a half minutes), with a screen that says how it goes and a button to open the game at once: OK on
+  a TV remote, or A on a controller. If both changed all the same, the save just played goes
+  to a slot of its own in RomM (*conflict*) and RomM's newest stays the newest until you choose.
   The save is also checked right as a game starts, before the emulator opens it: a newer one played on another device
   is brought first (the start waits a few seconds for it). When RomM cannot be asked, or both changed, the game starts
   as it is and a notice warns not to save over it. A save RomM did not take when the game closed is sent again later,
   and when Steam next starts. A game stopped from outside (a stream ended with Punktfunk set to close the game, for
   instance) closes the emulator the way its own Stop would, so the save is written and sent too.
+  While a game is open, RomM's address is asked `/api/heartbeat?in_use=5` every two minutes: a server that puts RomM
+  to sleep when nobody asks can read there how many minutes more it is needed, and RomM is awake for the save.
 - **Pictures.** Each entry gets its cover from RomM and, when RomM keeps them, ScreenScraper's logo and fanart
   (in RomM's `config.yml`, add `fanart` and `logo` to `scan.media`, then rescan with "update").
   The logo and wide picture RomM lacks are copied from Tender's entry of the same game while Tender is installed.

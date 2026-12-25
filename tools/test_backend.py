@@ -130,7 +130,7 @@ def add_save(rom_id, data, name, emulator="retroarch-melondsds", slot="autosave"
         "id": 100 + SAVE_CLOCK[0], "rom_id": rom_id, "file_name": "%s [2026-11-13 %02d]%s" % (stem, SAVE_CLOCK[0], ext),
         "file_name_no_tags": name, "file_extension": ext.lstrip("."), "file_size_bytes": len(data),
         "emulator": emulator, "slot": slot, "content_hash": romm_hash(data),
-        "updated_at": "2026-11-13T10:%02d:00Z" % SAVE_CLOCK[0], "missing_from_fs": False, "data": data, **more,
+        "updated_at": "2026-11-13T%02d:%02d:00Z" % (10 + SAVE_CLOCK[0] // 60, SAVE_CLOCK[0] % 60), "missing_from_fs": False, "data": data, **more,
     }
     romm.saves.append(save)
     return {k: v for k, v in save.items() if k != "data"}
@@ -155,14 +155,14 @@ class Handler(BaseHTTPRequestHandler):
         bearer = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
-        if self.path.endswith("/api/heartbeat") and self.path != "/api/heartbeat":
+        if self.path.split("?")[0].endswith("/api/heartbeat") and not self.path.startswith("/api/heartbeat"):
             # A web page for any other path, as RomM's own front end does.
             raw = b"<!doctype html><title>RomM</title>"
             self.send_response(200)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             return self.wfile.write(raw)
-        if self.path == "/api/heartbeat":
+        if self.path.split("?")[0] == "/api/heartbeat":
             romm.calls.append((method, self.path, bearer))
             return self.reply(200, {"SYSTEM": {"VERSION": "5.4.1"}}) if self.server is server else self.reply(404)
         if method == "POST" and self.path.startswith("/api/saves?"):
@@ -195,7 +195,8 @@ class Handler(BaseHTTPRequestHandler):
             if device is not None:
                 romm.saves[-1]["origin_device_id"] = device
                 romm.synced.add((device, saved["id"]))
-            return self.reply(201, saved)
+            # As RomM: the answer to an upload carries the microseconds its database then drops.
+            return self.reply(201, {**saved, "updated_at": saved["updated_at"].replace("Z", ".667680+00:00")})
         if method == "PUT" and self.path == "/api/users/1":
             from urllib.parse import parse_qs
             romm.calls.append((method, self.path, bearer))
@@ -1531,6 +1532,38 @@ def test_launcher_stop():
         os.remove(game)
 
 
+def test_launcher_tells():
+    # What the launcher says to the add-on, in a folder of its own with a socket that only listens.
+    here = os.path.join(TMP, "tells")
+    os.makedirs(here, mode=0o700)
+    launcher = os.path.join(here, "vistazo-launch")
+    shutil.copy2(main.LAUNCHER, launcher)
+    game = os.path.join(here, "Told.nds")
+    with open(game, "wb") as f:
+        f.write(b"rom")
+    main._write_private(os.path.join(here, "launch.json"), {"9": game})
+    with open(os.path.join(here, "flatpak"), "w") as f:
+        f.write("#!/bin/sh\nsleep 1\n")
+    os.chmod(os.path.join(here, "flatpak"), 0o755)
+    told = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(os.path.join(here, "launch.sock"))
+        listener.listen()
+
+        def hear():
+            while not told or b"ended" not in told[-1]:
+                c, _ = listener.accept()
+                with c:
+                    told.append(c.recv(64))
+
+        hearing = threading.Thread(target=hear, daemon=True)
+        hearing.start()
+        done = subprocess.run([launcher, "9"], env={"PATH": here + ":/usr/bin:/bin", "HOME": HOME}, timeout=20)
+        hearing.join(5)
+    check("told as it starts, while open and once closed", (done.returncode, told),
+          (0, [b"9\n", b"9 playing\n", b"9 ended\n"]))
+
+
 def test_download():
     target = os.path.join(ROMS, "nds", "Game.nds")
     romm.content[5] = DATA
@@ -1999,6 +2032,23 @@ def test_start_save():
             answer = c.recv(64)
         check("the launcher is answered", (answer, read()), (b"brought\n", b"newer still"))
 
+        # While the game is open RomM's server hears it is still needed, and the catalog does not
+        # take that for someone using RomM.
+        asked_at, romm.calls[:] = main._romm_asked["at"], []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(5)
+            c.connect(main.LAUNCH_SOCKET)
+            c.sendall(b"61 playing\n")
+            answer = c.recv(64)
+        for _ in range(50):
+            if romm.calls:
+                break
+            time.sleep(0.1)
+        check("game open: RomM kept awake", (answer, romm.calls, read()),
+              (b"asked\n", [("GET", "/api/heartbeat?in_use=%d" % main.IN_USE, "")], b"newer still"))
+        check("game open: not a use of RomM for the catalog", main._romm_asked["at"], asked_at)
+        check("game open: only its own games", run(plugin.save_playing(999)), {"state": "game"})
+
         # The game's page was opened and Play pressed at once: the page's look at the save is still
         # bringing RomM's. The start waits for it, and the game starts on what it brought.
         add_save(61, b"played on the PC again", "Start.srm")
@@ -2073,6 +2123,77 @@ def test_start_save():
             time.sleep(0.1)
         check("sent once RomM woke", (asleep[0], len(romm.uploads) - sent, romm.saves[-1]["data"]), (0, 1, b"played on the TV"))
         check("not one of its games", run(plugin.save_after_end(999)), {"state": "game"})
+
+        # From the TV, where nobody can be asked.
+        def tell(words):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+                c.settimeout(10)
+                c.connect(main.LAUNCH_SOCKET)
+                c.sendall(words)
+                answer = b""
+                while more := c.recv(64):
+                    answer += more
+            for _ in range(50):
+                if not main._after:
+                    break
+                time.sleep(0.1)
+            return answer
+
+        def in_slot(slot):
+            return [s["data"] for s in romm.saves if s["rom_id"] == 61 and s["slot"] == slot]
+
+        main.SAVE_AFTER_WAITS = (0,)
+        main._romm_save, again, main.LAUNCH_AGAIN, waking_now = real, main.LAUNCH_AGAIN, 0.1, main._waking
+        # RomM asleep and a newer save in it: waited for, and the newer save is there before the game starts.
+        run(plugin.save_sync(6100))
+        add_save(61, b"newest, from the Deck", "Start.srm")
+        main._romm_save, main._waking, asleep[0] = waking, lambda: True, 3
+        check("TV, RomM waking: waited for and brought", (tell(b"61 unseen\n"), read(), asleep[0]),
+              (b"waking\n" * 3 + b"brought\n", b"newest, from the Deck", 0))
+        # Out of reach, not waking: the game is not kept waiting.
+        away, main.LAUNCH_WAIT_AWAY = main.LAUNCH_WAIT_AWAY, 0.25
+        main._waking, asleep[0] = lambda: False, 99
+        began, answer = time.monotonic(), tell(b"61 unseen\n")
+        check("TV, RomM out of reach: started as it is, soon", (set(answer.split()), answer.split()[-1], time.monotonic() - began < 3),
+              ({b"away", b"unreachable"}, b"unreachable", True))
+        main.LAUNCH_WAIT_AWAY = away
+        # The player would not wait: told so, and a save that arrives later replaces nothing.
+        add_save(61, b"arrived too late", "Start.srm")
+        had = read()
+        main._waking, asleep[0] = lambda: True, 5
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(10)
+            c.connect(main.LAUNCH_SOCKET)
+            c.sendall(b"61 unseen\n")
+            c.recv(64)
+            check("TV, opened at once: answered", tell(b"61 go\n"), b"go\n")
+            answer = b""
+            while more := c.recv(64):
+                answer += more
+        time.sleep(0.8)
+        check("TV, opened at once: no save replaced under the game", (answer.split()[-1], read()), (b"go", had))
+        asleep[0] = 0
+        # RomM never answered at the start, so an old save was played on, while RomM had a newer
+        # one: that one must stay the newest, and the one played goes aside, whole.
+        add_save(61, b"newer, never brought", "Start.srm")
+        write(b"played on an old save")
+        tell(b"61 ended unseen\n")
+        check("TV, played on an old save: RomM's stays the newest", (in_slot("autosave")[-1], read()), (b"newer, never brought", b"played on an old save"))
+        check("TV: the one played is aside", (in_slot("conflict"), run(plugin.save_state(6100))["state"]), ([b"played on an old save"], "conflict"))
+        tell(b"61 ended unseen\n")
+        check("TV: not put aside twice", len(in_slot("conflict")), 1)
+        check("TV, still a conflict: started and said", tell(b"61 unseen\n"), b"conflict\n")
+        # What is aside never comes back by itself; the player's choice settles it.
+        check("the player keeps RomM's", (run(plugin.save_sync(6100, "romm"))["state"], read()), ("brought", b"newer, never brought"))
+        # With Steam in front nothing is sent: the player is asked there.
+        add_save(61, b"elsewhere again", "Start.srm")
+        write(b"here again")
+        sent = len(romm.uploads)
+        tell(b"61 ended\n")
+        check("with Steam in front: the player chooses", (run(plugin.save_state(6100))["state"], len(romm.uploads) - sent), ("conflict", 0))
+        check("settled for what follows", run(plugin.save_sync(6100, "deck"))["state"], "sent")
+        main.LAUNCH_AGAIN, main._waking, main._romm_save = again, waking_now, waking
+        main.SAVE_AFTER_WAITS = (0, 0.2, 0.2, 0.2)
 
         # Started again before the next try: left to that game's own end.
         write(b"played on the TV, then started again")
@@ -2158,6 +2279,14 @@ def test_saves():
     write(b"second save, after playing")
     check("changed here", run(plugin.save_state(500))["changed"], True)
     check("sent again", (sync()["state"], len(romm.uploads), romm.saves[-1]["data"]), ("sent", 2, b"second save, after playing"))
+
+    # Played twice in a row with no look at RomM in between: RomM's date for the save reads
+    # otherwise by then (no microseconds), and that is no change of the save.
+    write(b"second save, played on")
+    check("sent, not taken for a conflict", (sync()["state"], len(romm.uploads)), ("sent", 3))
+    write(b"second save, after playing")
+    check("nor the next time", (sync()["state"], len(romm.uploads)), ("sent", 4))
+    del romm.uploads[-2:]
 
     # Played elsewhere: RomM has a newer one and the one here did not change. A copy first, then brought.
     add_save(5, b"from another device", "Game.srm")
@@ -3520,6 +3649,7 @@ try:
     test_launcher()
     test_launcher_dolphin_extra()
     test_launcher_stop()
+    test_launcher_tells()
     test_download()
     test_archive()
     test_saves()

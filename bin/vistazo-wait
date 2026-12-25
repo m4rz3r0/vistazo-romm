@@ -1,0 +1,216 @@
+#!/usr/bin/python3 -I
+"""The screen shown on the TV while a game waits for its save: what is happening with RomM, for how
+long, and a button to open the game at once. Vistazo's own notices are not seen there.
+
+The launcher (vistazo-launch) starts it and writes one word per line on its input as things go:
+"contact", "waking", "away", and then maybe "unreachable" or "conflict", which stay on screen a
+few seconds before the game opens. It ends with 10 when the player asks for the game at once, and with
+0 when its input ends.
+
+The player may have in hand a TV remote (Punktfunk hands it on as a mouse and a keyboard: a click
+anywhere, or OK), an Xbox or PlayStation controller (its A or Start, read from the kernel), or a
+Steam Deck (its own controller, which the kernel gives no buttons of while Steam is not there to
+translate it: read as it comes, from hidraw)."""
+import glob
+import os
+import struct
+import sys
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+SKIP = 10
+USUAL = 75  # seconds RomM usually takes to start; only for how full the bar looks
+NOTICE = 8  # seconds the last word stays before the game opens
+GRACE = 1.0  # a button still held from choosing the game does not count
+EVENT = struct.Struct("llHHi")
+EV_KEY, BTN_A, BTN_START = 1, 304, 315
+KEYS = (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter, Gdk.KEY_space, Gdk.KEY_Select)
+DECK = "0003:000028DE:00001205"  # the Deck's controller, as hidraw names it (bus:vendor:product)
+# Its state report: 01 00, the kind (9), its length, a counter and then the buttons.
+DECK_KIND, DECK_AT, DECK_A, DECK_START = b"\x01\x00\x09", 8, 0x80, 0x40
+SPANISH = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.environ.get(k)), "").startswith("es")
+SAY = {
+    "contact": (("Contacting RomM", "To bring your latest save."),
+                ("Contactando con RomM", "Para traer tu última partida.")),
+    "waking": (("Opening RomM", "It usually takes about a minute.\nThe game opens by itself with your latest save."),
+               ("Abriendo RomM", "Suele tardar un minuto.\nEl juego se abrirá solo con tu última partida.")),
+    "away": (("RomM does not answer", "Trying again.\nIf there is no internet, open the game now."),
+             ("RomM no contesta", "Lo sigo intentando.\nSi no hay internet, abre ya el juego.")),
+    "unreachable": (("Playing with this PC's save", "RomM did not answer.\nIf it has a newer save, it will not be replaced."),
+                    ("Juegas con la partida de este PC", "RomM no ha contestado.\nSi allí hay una más nueva, no se sustituirá.")),
+    "conflict": (("Two different saves", "You play with this PC's. Both are kept:\nchoose one on the game's page in Vistazo."),
+                 ("Hay dos partidas distintas", "Juegas con la de este PC. Se guardan las dos:\nelige una en la ficha del juego, en Vistazo.")),
+}
+OPEN = (("Open now with this PC's save", "OK on the remote, or A on the controller"), ("Abrir ya con la de este PC", "OK en el mando de la tele o A en el de juego"))[SPANISH]
+LAST = ("unreachable", "conflict")
+
+
+class Screen(Gtk.Window):
+    def __init__(self, loop):
+        super().__init__(title="RomM", decorated=False)
+        self.loop, self.code = loop, 0
+        self.began = self.since = time.monotonic()
+        self.word, self.pads, self.left, self.decks = "", {}, b"", {}
+        monitors = Gdk.Display.get_default().get_monitors()
+        height = monitors.get_item(0).get_geometry().height if monitors.get_n_items() else 1080
+        self.set_style(max(0.6, height / 1080))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, css_classes=["all"])
+        self.title_label = Gtk.Label(css_classes=["what"], wrap=True, justify=Gtk.Justification.CENTER)
+        self.text = Gtk.Label(css_classes=["why"], wrap=True, justify=Gtk.Justification.CENTER, max_width_chars=52)
+        self.bar = Gtk.ProgressBar()
+        self.clock = Gtk.Label(css_classes=["clock"])
+        self.button = Gtk.Button(label=OPEN[0], halign=Gtk.Align.CENTER)
+        self.button.connect("clicked", lambda *_: self.skip())
+        self.hint = Gtk.Label(label=OPEN[1], css_classes=["clock"])
+        for child in (self.title_label, self.text, self.bar, self.clock, self.button, self.hint):
+            box.append(child)
+        self.set_child(box)
+        self.set_default_widget(self.button)
+        self.connect("close-request", lambda *_: self.end(0))
+        click = Gtk.GestureClick(button=0, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", lambda *_: self.skip())
+        self.add_controller(click)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", lambda _, key, *__: key in KEYS and bool(self.skip() or True))
+        self.add_controller(keys)
+        self.say("contact")
+        os.set_blocking(0, False)
+        GLib.io_add_watch(0, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.told)
+        GLib.timeout_add(200, self.tick)
+        self.find_pads()
+        GLib.timeout_add(1000, self.find_pads)
+        self.fullscreen()
+        self.present()
+        self.button.grab_focus()
+
+    def set_style(self, k):
+        px = lambda n: "%dpx" % round(n * k)
+        css = Gtk.CssProvider()
+        css.load_from_string("""
+            window { background: #000; color: #f2f2f2; }
+            .all { padding: %s; }
+            .what { font-size: %s; font-weight: 700; margin-bottom: %s; }
+            .why { font-size: %s; color: #b8b8b8; margin-bottom: %s; }
+            .clock { font-size: %s; color: #9a9a9a; margin-top: %s; }
+            progressbar trough { min-height: %s; min-width: %s; background: #242424; border: none; border-radius: 99px; }
+            progressbar progress { min-height: %s; background: #f2f2f2; border: none; border-radius: 99px; }
+            button { font-size: %s; font-weight: 700; padding: %s %s; margin-top: %s; border-radius: 99px;
+                     background: #f2f2f2; color: #000; border: none; box-shadow: none; }
+            button:focus { outline: %s solid #6db3ff; outline-offset: %s; }
+        """ % tuple(px(n) for n in (48, 54, 16, 30, 44, 25, 14, 10, 640, 10, 32, 18, 56, 44, 4, 5)))
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+    def say(self, word):
+        if word == self.word or word not in SAY:
+            return
+        if word in LAST or self.word in ("", "contact"):
+            self.since = time.monotonic()
+        self.word = word
+        what, why = SAY[word][SPANISH]
+        self.title_label.set_label(what)
+        self.text.set_label(why)
+
+    def told(self, *_):
+        try:
+            got = os.read(0, 4096)
+        except BlockingIOError:
+            return True
+        except OSError:
+            got = b""
+        if not got:
+            if self.word not in LAST:
+                self.end(0)
+            return False  # the last word stays its seconds: tick ends it
+        *lines, self.left = (self.left + got).split(b"\n")
+        for line in lines:
+            self.say(line.decode("ascii", "ignore").strip())
+        return True
+
+    def tick(self):
+        gone = time.monotonic() - self.since
+        if self.word in LAST:
+            self.bar.set_fraction(min(1, gone / NOTICE))
+            self.clock.set_label("")
+            if gone >= NOTICE:
+                self.end(0)
+        else:
+            # Never full before it is done: past the usual time it only creeps on.
+            self.bar.set_fraction(0.9 * gone / USUAL if gone < USUAL else min(0.98, 0.9 + (gone - USUAL) / 1000))
+            self.clock.set_label("%d s" % gone)
+        return True
+
+    def find_pads(self):
+        for path in glob.glob("/dev/input/event*") + [
+                os.path.join("/dev", name) for name in os.listdir("/sys/class/hidraw") if self.is_deck(name)]:
+            if path in self.pads:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue  # not this user's, or gone: asked again in a second
+            self.pads[path] = fd
+            GLib.io_add_watch(fd, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                              self.pressed, path)
+        return True
+
+    @staticmethod
+    def is_deck(name):
+        try:
+            with open("/sys/class/hidraw/%s/device/uevent" % name, encoding="utf-8", errors="replace") as f:
+                return "HID_ID=" + DECK in f.read().upper()
+        except OSError:
+            return False
+
+    def pressed(self, fd, condition, path):
+        deck = "hidraw" in path
+        try:
+            raw = os.read(fd, 64 if deck else EVENT.size * 64)
+        except BlockingIOError:
+            return True
+        except OSError:
+            raw = b""
+        if not raw:
+            os.close(fd)
+            self.pads.pop(path, None)
+            self.decks.pop(path, None)
+            return False
+        if deck:
+            if raw[:3] == DECK_KIND and len(raw) > DECK_AT + 1:
+                now = bool(raw[DECK_AT] & DECK_A or raw[DECK_AT + 1] & DECK_START)
+                # Its state comes over and over: only going down counts, and one seen up before.
+                if now and self.decks.get(path) is False:
+                    self.skip()
+                self.decks[path] = now
+            return True
+        for at in range(0, len(raw) - EVENT.size + 1, EVENT.size):
+            _, _, kind, code, value = EVENT.unpack_from(raw, at)
+            if kind == EV_KEY and value == 1 and code in (BTN_A, BTN_START):
+                self.skip()
+        return True
+
+    def skip(self):
+        if time.monotonic() - self.began >= GRACE:
+            self.end(0 if self.word in LAST else SKIP)
+
+    def end(self, code):
+        self.code = code
+        self.loop.quit()
+        return False
+
+
+def main():
+    if not Gtk.init_check():
+        return 1
+    loop = GLib.MainLoop()
+    screen = Screen(loop)
+    loop.run()
+    return screen.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

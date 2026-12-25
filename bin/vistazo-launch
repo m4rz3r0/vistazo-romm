@@ -10,18 +10,29 @@
 import json
 import os
 import re
+import resource
 import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 RETRODECK = "net.retrodeck.retrodeck"
 # How long the save is waited for: a little longer than Vistazo RomM takes at most (LAUNCH_WAIT).
 WAIT = 30
+# From the TV (vistazo-play) a RomM that is waking up is waited for: a little over LAUNCH_WAIT_UNSEEN.
+WAIT_UNSEEN = 165
+SCREEN_AFTER = 1  # seconds before anything is shown: with RomM awake nothing is
+SCREEN_SKIP = 10  # what vistazo-wait ends with when the player asks for the game at once
+SCREEN_CLOSES = 12  # seconds it has to close, its last word included
+UNSEEN = os.environ.get("VISTAZO_UNSEEN") == "1"
 # How long an emulator asked to stop is given before it is asked again, which makes it stop at
 # once: well inside the 10 seconds Punktfunk waits before killing this launcher.
 INSIST = 5
+# How often Vistazo RomM is told that the game is still open, so that a RomM that sleeps when nobody
+# asks is awake when the save is sent back. Well inside IN_USE (main.py).
+PLAYING_EVERY = 120
 # Options for Dolphin for this one launch of a Wii game, left in this user's runtime folder by
 # whoever starts it (a Punktfunk launch hook, say, to play with an emulated Wii Remote instead of
 # real ones). The emulator's command goes through RetroDECK's shell, so only "-C System.Section.Key=
@@ -104,8 +115,11 @@ def with_dolphin_extra(path, emulator):
 def save_in_step(here, rom_id):
     """Asks Vistazo RomM, when it is running, to bring the game's save in step with RomM before
     the emulator opens it (another device may have played since), and waits for its answer. Any
-    trouble, or no answer in time, and the game starts as it is: Vistazo says so on screen."""
+    trouble, or no answer in time, and the game starts as it is: Vistazo says so on screen, or
+    this launcher when the screen is the TV's."""
     import socket
+    if UNSEEN:
+        return save_in_step_unseen(here, rom_id)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(2)
@@ -118,15 +132,121 @@ def save_in_step(here, rom_id):
         pass
 
 
+def ask(here, words, wait):
+    """A line to Vistazo RomM, and what it answers within `wait` seconds (b"" for nothing)."""
+    import socket
+    got = b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(wait)
+            s.connect(os.path.join(here, "launch.sock"))
+            s.sendall(words)
+            while True:
+                more = s.recv(64)
+                if not more:
+                    return got
+                got += more
+    except (OSError, ValueError):
+        return got
+
+
+class Screen:
+    """The TV's screen while the save is waited for (vistazo-wait), where it can be shown."""
+
+    def __init__(self, here):
+        self.program = os.path.join(here, "vistazo-wait")
+        self.child = None
+        self.failed = not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) or not os.path.isfile(self.program)
+
+    def say(self, word):
+        if self.child is None and not self.failed:
+            try:
+                self.child = subprocess.Popen([self.program], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.failed = True
+        if self.child is not None:
+            try:
+                self.child.stdin.write(word.encode("ascii") + b"\n")
+                self.child.stdin.flush()
+            except OSError:
+                pass  # closed by the player, or it could not open: see skipped
+
+    def skipped(self):
+        """Whether the player asked for the game at once."""
+        return self.child is not None and self.child.poll() == SCREEN_SKIP
+
+    def close(self):
+        """The game opens now. A last word on screen has its few seconds first."""
+        if self.child is not None:
+            try:
+                self.child.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.child.wait(SCREEN_CLOSES)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+                self.child.wait()
+
+
+def save_in_step_unseen(here, rom_id):
+    """save_in_step for the TV: with a screen while it takes long, which says how it goes and lets
+    the player open the game at once, and a last word when the save may not be the newest."""
+    import socket
+    screen, word, left = Screen(here), "", b""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(os.path.join(here, "launch.sock"))
+            s.sendall(rom_id.encode("ascii") + b" unseen\n")
+            s.settimeout(0.2)
+            began = time.monotonic()
+            shown = ""
+            while time.monotonic() - began < WAIT_UNSEEN:
+                try:
+                    got = s.recv(64)
+                    if not got:
+                        break
+                    *lines, left = (left + got).split(b"\n")
+                    if lines:
+                        word = lines[-1].decode("ascii", "ignore")
+                except socket.timeout:
+                    pass
+                now = word or "contact"
+                if time.monotonic() - began > SCREEN_AFTER and now != shown and now in ("contact", "waking", "away"):
+                    screen.say(now)
+                    shown = now
+                if screen.skipped():
+                    # Told first: from then on Vistazo replaces no save under the game.
+                    ask(here, rom_id.encode("ascii") + b" go\n", 8)
+                    return
+    except (OSError, ValueError):
+        pass
+    last = {"conflict": "conflict", "synced": "", "sent": "", "brought": "", "none": ""}.get(word, "unreachable" if word else "")
+    if last:
+        screen.say(last)
+    screen.close()
+
+
+def keep_awake(here, rom_id, over):
+    """Tells Vistazo RomM the game is open, now and every PLAYING_EVERY seconds until `over`. In a
+    thread of its own: an add-on slow to answer never delays the game's stop."""
+    while True:
+        ask(here, rom_id.encode("ascii") + b" playing\n", 5)
+        if over.wait(PLAYING_EVERY):
+            return
+
+
 def save_after(here, rom_id):
     """Tells Vistazo RomM the game has closed, so it sends the save to RomM itself: Steam may be
-    closing as well. Only the telling is waited for, briefly."""
+    closing as well. Only the telling is waited for, briefly. A game started by vistazo-play was
+    played on the TV, where none of Vistazo's notices are seen: that is told too."""
     import socket
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(2)
             s.connect(os.path.join(here, "launch.sock"))
-            s.sendall(rom_id.encode("ascii") + b" ended\n")
+            s.sendall(rom_id.encode("ascii") + (b" ended unseen\n" if UNSEEN else b" ended\n"))
             while s.recv(64):
                 pass
     except (OSError, ValueError):
@@ -223,12 +343,20 @@ def main(argv):
             signal.signal(number, on_signal)
     if stopping:  # asked to stop while the save was being put in step: the game is not started
         return 128 + stopping[0]
+    # An emulator that crashes (Dolphin may, when its screen goes away under it) must not have its
+    # memory written to the disk: gigabytes that leave the machine unusable for minutes.
+    try:
+        resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+    except (OSError, ValueError):
+        pass
     try:
         # Every descriptor Steam left open is passed on, as when this launcher was replaced by it.
         child = subprocess.Popen(["flatpak", "run", RETRODECK] + (["-e", emulator] if emulator else []) + [path],
                                  close_fds=False)
     except OSError as e:
         return fail("flatpak did not start: %s" % e)
+    over = threading.Event()
+    threading.Thread(target=keep_awake, args=(here, argv[1], over), daemon=True).start()
     sent = {}  # process -> when it was asked to stop
     insisted = set()
     handled = 0
@@ -242,6 +370,7 @@ def main(argv):
             handled = len(stopping)
             forward(child.pid, sent)
         insist(sent, insisted)
+    over.set()
     save_after(here, argv[1])
     return code if code >= 0 else 128 - code
 
